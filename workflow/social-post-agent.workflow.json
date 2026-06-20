@@ -1,0 +1,568 @@
+{
+  "name": "Social Post AI Agent — generate, brand, approve, publish",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "when_clicking_'execute_workflow'",
+      "name": "When clicking 'Execute workflow'",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -340,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "f1",
+              "name": "topic",
+              "value": "Eco-friendly bamboo water bottle launch",
+              "type": "string"
+            },
+            {
+              "id": "f2",
+              "name": "brandName",
+              "value": "GreenSip",
+              "type": "string"
+            },
+            {
+              "id": "f3",
+              "name": "platform",
+              "value": "Instagram",
+              "type": "string"
+            },
+            {
+              "id": "f4",
+              "name": "minWords",
+              "value": 90,
+              "type": "number"
+            },
+            {
+              "id": "f5",
+              "name": "maxWords",
+              "value": 150,
+              "type": "number"
+            },
+            {
+              "id": "f6",
+              "name": "attempt",
+              "value": 0,
+              "type": "number"
+            },
+            {
+              "id": "f7",
+              "name": "feedback",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "f8",
+              "name": "llmModel",
+              "value": "llama-3.3-70b-versatile",
+              "type": "string"
+            },
+            {
+              "id": "f9",
+              "name": "llmBaseUrl",
+              "value": "https://api.groq.com/openai/v1",
+              "type": "string"
+            },
+            {
+              "id": "f10",
+              "name": "mockPublishUrl",
+              "value": "https://httpbin.org/post",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "campaign_brief",
+      "name": "Campaign Brief",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -120,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const j = $input.first().json;\nconst min = j.minWords ?? 90, max = j.maxWords ?? 150;\nconst attempt = j.attempt ?? 0;\nconst feedback = j.feedback ?? \"\";\n\n// System prompt forces a strict JSON contract so we can parse caption + headline.\nconst system = \"You are a senior social media copywriter. \" +\n  \"Return ONLY valid JSON (no markdown code fences) in exactly this shape: \" +\n  '{\"caption\":\"<the post text>\",\"headline\":\"<max 8 words for the image>\"}. ' +\n  `The \"caption\" MUST be between ${min} and ${max} words.`;\n\nlet user = `Write one ${j.platform} post for the brand \"${j.brandName}\".\\n` +\n  `Topic: ${j.topic}\\n` +\n  `Tone: upbeat and benefit-led, 2-3 tasteful emojis, end with a clear call-to-action and 3 relevant hashtags.\\n` +\n  `Caption length: STRICTLY ${min}-${max} words. Headline: max 8 punchy words.`;\n\n// On a retry, feed the model the specific reason the last attempt failed.\nif (attempt > 0 && feedback) {\n  user += `\\n\\nREVISION NOTE (attempt ${attempt}): ${feedback}`;\n}\n\nreturn [{ json: { ...j, attempt, messages: [\n  { role: \"system\", content: system },\n  { role: \"user\", content: user }\n] } }];\n"
+      },
+      "id": "build_prompt",
+      "name": "Build Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        100,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.llmBaseUrl }}/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $json.llmModel, temperature: 0.7, messages: $json.messages }) }}",
+        "options": {}
+      },
+      "id": "generate_caption_llm",
+      "name": "Generate Caption (LLM)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        320,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Runs after the LLM HTTP call (which REPLACES $json with the API response),\n// so we pull the static brief from the Campaign Brief node and the attempt\n// counter from the Build Prompt node by name.\nconst llm   = $input.first().json;\nconst brief = $('Campaign Brief').first().json;\nconst bp    = $('Build Prompt').first().json;\nconst maxAttempts = 3;\n\nlet content = (llm.choices && llm.choices[0] && llm.choices[0].message && llm.choices[0].message.content) || \"\";\ncontent = content.replace(/```json/gi, \"\").replace(/```/g, \"\").trim();\n\nlet caption = \"\", headline = \"\";\ntry {\n  const parsed = JSON.parse(content);\n  caption  = (parsed.caption  || \"\").trim();\n  headline = (parsed.headline || \"\").trim();\n} catch (e) {\n  caption  = content;                                  // fallback if not valid JSON\n  headline = content.split(/\\s+/).slice(0, 6).join(\" \");\n}\n\nconst wordCount = caption ? caption.split(/\\s+/).filter(Boolean).length : 0;\nconst min = brief.minWords, max = brief.maxWords;\nconst isValid = wordCount >= min && wordCount <= max;\nconst attempt = (bp.attempt ?? 0) + 1;\nconst needsRetry = !isValid && attempt < maxAttempts;   // regenerate, do not truncate\n\nlet feedback = \"\";\nif (!isValid) {\n  feedback = wordCount < min\n    ? `The previous caption was only ${wordCount} words. Expand it to between ${min} and ${max} words.`\n    : `The previous caption was ${wordCount} words. Shorten it to between ${min} and ${max} words.`;\n}\n\nreturn [{ json: { ...brief, caption, headline, wordCount, isValid, attempt, needsRetry, feedback } }];\n"
+      },
+      "id": "check_word_count",
+      "name": "Check Word Count",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        540,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "r1",
+              "leftValue": "={{ $json.needsRetry }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "needs_retry",
+      "name": "Needs Retry?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        760,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Brand image compositing with zero system dependencies:\n// build an SVG with the brand background + logo (top-right) + headline (lower-middle).\nconst LOGO_B64 = \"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\";\nconst j = $input.first().json;\nconst brand = j.brandName || \"Brand\";\nconst headline = j.headline || j.caption || \"\";\n\nfunction esc(s){return String(s).replace(/&/g,\"&amp;\").replace(/</g,\"&lt;\").replace(/>/g,\"&gt;\").replace(/\"/g,\"&quot;\");}\nfunction wrap(text,max){const words=String(text).split(/\\s+/);const lines=[];let line=\"\";for(const w of words){if((line+\" \"+w).trim().length>max){if(line)lines.push(line);line=w;}else line=(line+\" \"+w).trim();}if(line)lines.push(line);return lines;}\n\nconst W=1080,H=1080;\nconst lines = wrap(headline,22).slice(0,3);\nconst lineH=96, startY=760-(lines.length-1)*lineH/2;\nconst tspans = lines.map((l,i)=>`<tspan x=\"${W/2}\" y=\"${startY+i*lineH}\">${esc(l)}</tspan>`).join(\"\");\n\nconst svg = `<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${W}\" height=\"${H}\" viewBox=\"0 0 ${W} ${H}\">\n  <defs><linearGradient id=\"bg\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#0E7C4B\"/><stop offset=\"100%\" stop-color=\"#063D25\"/></linearGradient></defs>\n  <rect width=\"${W}\" height=\"${H}\" fill=\"url(#bg)\"/>\n  <rect x=\"60\" y=\"60\" width=\"${W-120}\" height=\"${H-120}\" rx=\"36\" fill=\"none\" stroke=\"#7ED957\" stroke-width=\"4\" opacity=\"0.6\"/>\n  <image x=\"${W-220}\" y=\"40\" width=\"160\" height=\"160\" href=\"data:image/png;base64,${LOGO_B64}\"/>\n  <text x=\"80\" y=\"160\" font-family=\"Arial, sans-serif\" font-size=\"34\" fill=\"#7ED957\" font-weight=\"700\">${esc(brand)}</text>\n  <text text-anchor=\"middle\" font-family=\"Arial, sans-serif\" font-size=\"78\" font-weight=\"800\" fill=\"#FFFFFF\">${tspans}</text>\n  <text x=\"${W/2}\" y=\"980\" text-anchor=\"middle\" font-family=\"Arial, sans-serif\" font-size=\"30\" fill=\"#DCFCE7\">${esc(brand)} &#183; swipe to learn more</text>\n</svg>`;\n\nconst binaryData = await this.helpers.prepareBinaryData(Buffer.from(svg), \"social_post.svg\", \"image/svg+xml\");\nreturn [{ json: { ...j, imageGenerated: true, imageFormat: \"svg\" }, binary: { data: binaryData } }];\n"
+      },
+      "id": "compose_post_image_svg",
+      "name": "Compose Post Image (SVG)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        980,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "resume": "form",
+        "formTitle": "Approve this social post?",
+        "formDescription": "={{ 'Platform: ' + $('Check Word Count').item.json.platform + '\\nWords: ' + $('Check Word Count').item.json.wordCount + '\\n\\n' + $('Check Word Count').item.json.caption }}",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Decision",
+              "fieldType": "dropdown",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "Approve"
+                  },
+                  {
+                    "option": "Reject"
+                  }
+                ]
+              },
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "human_approval",
+      "name": "Human Approval",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1200,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a1",
+              "leftValue": "={{ $json.Decision }}",
+              "rightValue": "Approve",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "approved",
+      "name": "Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1420,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Campaign Brief').item.json.mockPublishUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ platform: 'facebook', brand: $('Check Word Count').item.json.brandName, headline: $('Check Word Count').item.json.headline, caption: $('Check Word Count').item.json.caption, status: 'PUBLISHED (mock)', posted_at: $now.toISO() }) }}",
+        "options": {}
+      },
+      "id": "publish_to_facebook_mock",
+      "name": "Publish to Facebook (mock)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1640,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Campaign Brief').item.json.mockPublishUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ platform: 'instagram', brand: $('Check Word Count').item.json.brandName, headline: $('Check Word Count').item.json.headline, caption: $('Check Word Count').item.json.caption, status: 'PUBLISHED (mock)', posted_at: $now.toISO() }) }}",
+        "options": {}
+      },
+      "id": "publish_to_instagram_mock",
+      "name": "Publish to Instagram (mock)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1860,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "s1",
+              "name": "status",
+              "value": "Published to Facebook + Instagram (MOCK)",
+              "type": "string"
+            },
+            {
+              "id": "s2",
+              "name": "facebook_post_id",
+              "value": "=fb_{{ $now.toMillis() }}",
+              "type": "string"
+            },
+            {
+              "id": "s3",
+              "name": "instagram_post_id",
+              "value": "=ig_{{ $now.toMillis() }}",
+              "type": "string"
+            },
+            {
+              "id": "s4",
+              "name": "published_caption",
+              "value": "={{ $('Check Word Count').item.json.caption }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "publish_summary",
+      "name": "Publish Summary",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2080,
+        360
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "rejected_-_stop",
+      "name": "Rejected — Stop",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1640,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## ⚙️ SETUP (1 minute)\n1. Open **Generate Caption (LLM)** → Credential → create **Header Auth** named `LLM API (Groq)`:\n   - **Name:** `Authorization`\n   - **Value:** `Bearer gsk_...` (free key from console.groq.com)\n2. Edit **Campaign Brief** to set your topic/brand.\n3. Click **Execute workflow**.",
+        "height": 320,
+        "width": 420,
+        "color": 6
+      },
+      "id": "note_setup",
+      "name": "note_setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -360,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1) AI generation + self-correcting length loop\nThe LLM returns JSON `{caption, headline}`. **Check Word Count** counts the caption; if it is outside **90–150 words**, **Needs Retry?** loops back to **Build Prompt** with feedback (regenerate, never truncate). Max 3 attempts.",
+        "height": 230,
+        "width": 700,
+        "color": 4
+      },
+      "id": "note_gen",
+      "name": "note_gen",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        80,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2) Brand image compositing\nLogo (top-right) + headline (lower-middle) over a branded canvas, built as an SVG in a Code node (no external deps).",
+        "height": 180,
+        "width": 360,
+        "color": 5
+      },
+      "id": "note_img",
+      "name": "note_img",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        960,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3) Human-in-the-loop\n**Wait** node pauses and shows an **approval form** (Approve / Reject). Nothing is published until a human approves.",
+        "height": 180,
+        "width": 340,
+        "color": 3
+      },
+      "id": "note_hitl",
+      "name": "note_hitl",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1180,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 4) Mock publish\nApproved → POST to a mock endpoint as **Facebook** + **Instagram** (no real social API). Rejected → stop.",
+        "height": 160,
+        "width": 360,
+        "color": 2
+      },
+      "id": "note_pub",
+      "name": "note_pub",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1620,
+        760
+      ]
+    }
+  ],
+  "connections": {
+    "When clicking 'Execute workflow'": {
+      "main": [
+        [
+          {
+            "node": "Campaign Brief",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Campaign Brief": {
+      "main": [
+        [
+          {
+            "node": "Build Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Prompt": {
+      "main": [
+        [
+          {
+            "node": "Generate Caption (LLM)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Caption (LLM)": {
+      "main": [
+        [
+          {
+            "node": "Check Word Count",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Word Count": {
+      "main": [
+        [
+          {
+            "node": "Needs Retry?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Retry?": {
+      "main": [
+        [
+          {
+            "node": "Build Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Compose Post Image (SVG)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose Post Image (SVG)": {
+      "main": [
+        [
+          {
+            "node": "Human Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Human Approval": {
+      "main": [
+        [
+          {
+            "node": "Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved?": {
+      "main": [
+        [
+          {
+            "node": "Publish to Facebook (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rejected — Stop",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Publish to Facebook (mock)": {
+      "main": [
+        [
+          {
+            "node": "Publish to Instagram (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Publish to Instagram (mock)": {
+      "main": [
+        [
+          {
+            "node": "Publish Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templatecredsSetupCompleted": false
+  },
+  "tags": []
+}
